@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Link Shortener</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInWithCustomToken, signInAnonymously, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, getDoc, addDoc, setDoc, onSnapshot, collection, query, where } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Global variables for Firebase configuration
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        let app;
+        let db;
+        let auth;
+        let userId = null;
+
+        const mainContainer = document.getElementById('main-container');
+        const appContainer = document.getElementById('app-container');
+        const loginContainer = document.getElementById('login-container');
+        const statusMessage = document.getElementById('status-message');
+        const longUrlInput = document.getElementById('long-url');
+        const shortenBtn = document.getElementById('shorten-btn');
+        const linksList = document.getElementById('links-list');
+        const userIdDisplay = document.getElementById('user-id-display');
+        const logoutBtn = document.getElementById('logout-btn');
+
+        // Dark mode toggle
+        const toggleTheme = document.getElementById('toggle-theme');
+        toggleTheme.addEventListener('click', () => {
+            document.documentElement.classList.toggle('dark');
+        });
+
+        // Initialize Firebase
+        function initializeFirebase() {
+            try {
+                if (Object.keys(firebaseConfig).length === 0) {
+                    console.error("Firebase config is missing. App cannot function without it.");
+                    showStatusMessage("Error: Firebase configuration is missing.", 'text-red-500');
+                    return;
+                }
+                app = initializeApp(firebaseConfig);
+                auth = getAuth(app);
+                db = getFirestore(app);
+                setupAuthListener();
+                handleRedirect();
+            } catch (error) {
+                console.error("Error initializing Firebase:", error);
+                showStatusMessage("Error initializing app. Check console for details.", 'text-red-500');
+            }
+        }
+
+        // Handle redirection for shortened links
+        async function handleRedirect() {
+            const params = new URLSearchParams(window.location.search);
+            const shortId = params.get('q');
+            if (shortId) {
+                appContainer.classList.add('hidden');
+                loginContainer.classList.add('hidden');
+                showStatusMessage("Redirecting...", 'text-yellow-500');
+                const docRef = doc(db, "artifacts", appId, "public", "data", "urls", shortId);
+                try {
+                    const docSnap = await getDoc(docRef);
+                    if (docSnap.exists()) {
+                        const data = docSnap.data();
+                        window.location.href = data.longUrl;
+                    } else {
+                        showStatusMessage("Link not found.", 'text-red-500');
+                    }
+                } catch (error) {
+                    console.error("Error fetching document:", error);
+                    showStatusMessage("Error redirecting. Please try again.", 'text-red-500');
+                }
+            } else {
+                appContainer.classList.remove('hidden');
+            }
+        }
+
+        // Setup authentication listener
+        function setupAuthListener() {
+            onAuthStateChanged(auth, async (user) => {
+                if (user) {
+                    userId = user.uid;
+                    userIdDisplay.textContent = `User ID: ${userId}`;
+                    loginContainer.classList.add('hidden');
+                    appContainer.classList.remove('hidden');
+                    setupRealtimeLinksListener();
+                } else {
+                    userId = null;
+                    appContainer.classList.add('hidden');
+                    loginContainer.classList.remove('hidden');
+                    // Automatically sign in
+                    try {
+                        if (initialAuthToken) {
+                            await signInWithCustomToken(auth, initialAuthToken);
+                        } else {
+                            await signInAnonymously(auth);
+                        }
+                    } catch (error) {
+                        console.error("Firebase auth error:", error);
+                        showStatusMessage("Login failed. Check console for details.", 'text-red-500');
+                    }
+                }
+            });
+        }
+
+        // Set up Firestore listener for real-time link updates
+        function setupRealtimeLinksListener() {
+            if (!userId) {
+                return;
+            }
+            const collectionPath = `artifacts/${appId}/users/${userId}/urls`;
+            const linksQuery = collection(db, collectionPath);
+
+            onSnapshot(linksQuery, (snapshot) => {
+                linksList.innerHTML = '';
+                if (snapshot.empty) {
+                    showStatusMessage("No links found. Shorten one now!", 'text-gray-500');
+                } else {
+                    showStatusMessage("", 'hidden');
+                    snapshot.forEach(doc => {
+                        const linkData = doc.data();
+                        const shortId = doc.id;
+                        const listItem = document.createElement('li');
+                        const shortUrl = `${window.location.origin}/?q=${shortId}`;
+                        listItem.className = 'bg-gray-100 dark:bg-gray-700 p-4 rounded-lg shadow flex flex-col sm:flex-row justify-between items-center mb-4';
+                        listItem.innerHTML = `
+                            <div class="flex-grow text-left w-full sm:w-auto mb-2 sm:mb-0">
+                                <p class="text-sm text-gray-500 dark:text-gray-400 font-mono break-all">${linkData.longUrl}</p>
+                                <a href="${shortUrl}" target="_blank" class="text-indigo-600 dark:text-indigo-400 font-bold hover:underline transition-all duration-300 break-all">${shortUrl}</a>
+                            </div>
+                            <div class="flex-shrink-0 mt-2 sm:mt-0">
+                                <button class="copy-btn bg-indigo-500 hover:bg-indigo-600 text-white font-bold py-2 px-4 rounded-lg shadow-md transition-all duration-300 transform hover:scale-105">
+                                    Copy Link
+                                </button>
+                            </div>
+                        `;
+                        const copyBtn = listItem.querySelector('.copy-btn');
+                        copyBtn.addEventListener('click', () => {
+                            copyToClipboard(shortUrl, copyBtn);
+                        });
+                        linksList.appendChild(listItem);
+                    });
+                }
+            });
+        }
+
+        // Handle URL shortening
+        shortenBtn.addEventListener('click', async () => {
+            const longUrl = longUrlInput.value.trim();
+            if (!longUrl) {
+                showStatusMessage("Please enter a valid URL.", 'text-red-500');
+                return;
+            }
+
+            if (!userId) {
+                showStatusMessage("User not authenticated. Please wait.", 'text-red-500');
+                return;
+            }
+            
+            showStatusMessage("Shortening link...", 'text-yellow-500');
+            shortenBtn.disabled = true;
+
+            const collectionPath = `artifacts/${appId}/users/${userId}/urls`;
+            
+            try {
+                // Check if URL already exists for this user
+                const q = query(collection(db, collectionPath), where("longUrl", "==", longUrl));
+                const querySnapshot = await getDocs(q);
+                
+                if (!querySnapshot.empty) {
+                    showStatusMessage("This URL has already been shortened.", 'text-green-500');
+                    longUrlInput.value = '';
+                    shortenBtn.disabled = false;
+                    return;
+                }
+
+                // Use crypto.randomUUID for a unique ID
+                const shortId = crypto.randomUUID().substring(0, 8); // Keep it short and readable
+
+                // Save the link to a public collection for easy lookup
+                const publicCollectionPath = `artifacts/${appId}/public/data/urls`;
+                await setDoc(doc(db, publicCollectionPath, shortId), {
+                    longUrl: longUrl,
+                    createdAt: new Date()
+                });
+
+                // Also save it to the user's private collection
+                await addDoc(collection(db, collectionPath), {
+                    shortId: shortId,
+                    longUrl: longUrl,
+                    createdAt: new Date()
+                });
+
+                showStatusMessage("Link shortened successfully!", 'text-green-500');
+                longUrlInput.value = '';
+
+            } catch (error) {
+                console.error("Error shortening link:", error);
+                showStatusMessage("An error occurred. Please try again.", 'text-red-500');
+            } finally {
+                shortenBtn.disabled = false;
+            }
+        });
+
+        // Logout functionality
+        logoutBtn.addEventListener('click', async () => {
+            try {
+                await signOut(auth);
+                showStatusMessage("You have been logged out.", 'text-green-500');
+            } catch (error) {
+                console.error("Error logging out:", error);
+                showStatusMessage("Logout failed. Please try again.", 'text-red-500');
+            }
+        });
+
+        // Utility function to show a status message
+        function showStatusMessage(message, colorClass) {
+            statusMessage.textContent = message;
+            statusMessage.className = `mt-4 text-center ${colorClass}`;
+            if (message) {
+                setTimeout(() => {
+                    statusMessage.textContent = '';
+                }, 5000);
+            }
+        }
+
+        // Utility to copy text to clipboard
+        function copyToClipboard(text, buttonElement) {
+            if (navigator.clipboard) {
+                navigator.clipboard.writeText(text).then(() => {
+                    const originalText = buttonElement.textContent;
+                    buttonElement.textContent = 'Copied!';
+                    setTimeout(() => {
+                        buttonElement.textContent = originalText;
+                    }, 2000);
+                }).catch(err => {
+                    console.error('Could not copy text: ', err);
+                });
+            } else {
+                // Fallback for older browsers
+                const tempInput = document.createElement('input');
+                tempInput.value = text;
+                document.body.appendChild(tempInput);
+                tempInput.select();
+                document.execCommand('copy');
+                document.body.removeChild(tempInput);
+                const originalText = buttonElement.textContent;
+                buttonElement.textContent = 'Copied!';
+                setTimeout(() => {
+                    buttonElement.textContent = originalText;
+                }, 2000);
+            }
+        }
+
+        // Start the app on window load
+        window.onload = initializeFirebase;
+    </script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap');
+        body {
+            font-family: 'Inter', sans-serif;
+            transition: background-color 0.3s, color 0.3s;
+        }
+    </style>
+</head>
+<body class="bg-gray-50 text-gray-900 dark:bg-gray-900 dark:text-gray-100 transition-colors duration-300 min-h-screen flex items-center justify-center p-4">
+
+    <!-- Main Container -->
+    <div id="main-container" class="w-full max-w-2xl mx-auto">
+        <!-- Login Container -->
+        <div id="login-container" class="hidden text-center">
+            <h1 class="text-4xl sm:text-5xl font-extrabold text-indigo-600 dark:text-indigo-400 mb-4 animate-fade-in-down">Welcome to Linky!</h1>
+            <p class="text-lg text-gray-600 dark:text-gray-300 mb-6 animate-fade-in-up">Please wait while we log you in...</p>
+            <div class="relative w-24 h-24 mx-auto">
+                <div class="absolute inset-0 border-4 border-t-4 border-indigo-500 dark:border-indigo-400 border-solid rounded-full animate-spin-slow"></div>
+                <div class="absolute inset-2 border-4 border-t-4 border-transparent border-solid rounded-full animate-spin-fast"></div>
+            </div>
+            <p id="user-id-display" class="mt-8 text-sm text-gray-500 dark:text-gray-400 font-mono break-all"></p>
+        </div>
+
+        <!-- App Container -->
+        <div id="app-container" class="hidden">
+            <div class="bg-white dark:bg-gray-800 p-8 sm:p-12 rounded-2xl shadow-2xl space-y-8 relative">
+                <button id="toggle-theme" class="absolute top-4 right-4 p-2 rounded-full text-gray-500 hover:text-indigo-600 dark:text-gray-400 dark:hover:text-indigo-400 transition-colors duration-300">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z"></path></svg>
+                </button>
+                <div class="text-center">
+                    <h1 class="text-4xl sm:text-5xl font-extrabold text-indigo-600 dark:text-indigo-400 mb-2">Linky</h1>
+                    <p class="text-lg text-gray-600 dark:text-gray-300">Your personal URL shortener.</p>
+                </div>
+                
+                <form id="shorten-form" onsubmit="event.preventDefault();">
+                    <div class="flex flex-col sm:flex-row space-y-4 sm:space-y-0 sm:space-x-4">
+                        <input id="long-url" type="url" placeholder="Paste your long URL here..." class="flex-grow p-4 rounded-xl border border-gray-300 dark:border-gray-700 bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-gray-100 focus:outline-none focus:ring-2 focus:ring-indigo-500 transition-all duration-300" required>
+                        <button id="shorten-btn" type="submit" class="w-full sm:w-auto p-4 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl shadow-md transition-all duration-300 transform hover:scale-105">
+                            Shorten
+                        </button>
+                    </div>
+                </form>
+                
+                <p id="status-message" class="text-center"></p>
+
+                <div>
+                    <h2 class="text-2xl font-bold mb-4 text-gray-800 dark:text-gray-200">Your Shortened Links</h2>
+                    <ul id="links-list" class="space-y-4">
+                        <!-- Links will be populated here -->
+                    </ul>
+                </div>
+            </div>
+            
+            <div class="mt-8 text-center">
+                <p id="user-id-display" class="mt-8 text-sm text-gray-500 dark:text-gray-400 font-mono break-all"></p>
+                <button id="logout-btn" class="mt-4 text-gray-600 dark:text-gray-400 hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors duration-300">
+                    Logout
+                </button>
+            </div>
+        </div>
+    </div>
+</body>
+</html>
